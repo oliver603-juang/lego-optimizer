@@ -1,0 +1,951 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>樂高抽屜最佳化模擬器 (手動搬移版)</title>
+	<link rel="manifest" href="manifest.json">
+    <meta name="theme-color" content="#2563eb">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <link rel="apple-touch-icon" href="icon-192.png">
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, getDocs, writeBatch, doc, updateDoc, arrayUnion, arrayRemove, getDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // --- Firebase Config ---
+        const fallbackConfig = {
+          apiKey: "AIzaSyAXwfm45p417iStJ556rYxR-qsty6dSaXc",
+          authDomain: "lego-number.firebaseapp.com",
+          projectId: "lego-number",
+          storageBucket: "lego-number.firebasestorage.app",
+          messagingSenderId: "1041577725604",
+          appId: "1:1041577725604:web:b46696cd0933d1a3602031",
+          measurementId: "G-25BT9NGHW1"
+        };
+
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : fallbackConfig;
+        
+        let db;
+        let allParts = []; 
+        let simulatedMapping = {}; 
+        let selectedPartId = null;
+// ==========================================
+        //   搬移任務清單系統 (Migration System)
+        // ==========================================
+
+        let pendingMoves = [];
+        let completedMovesCount = 0;
+
+		// 1. 顯示搬移視窗 (已修改：自動隱藏 "New" 的項目)
+        window.showMigrationModal = () => {
+            const listContainer = document.getElementById('migration-list-container');
+            listContainer.innerHTML = '';
+            pendingMoves = [];
+            completedMovesCount = 0;
+
+            allParts.forEach(p => {
+                const oldLoc = p.current_drawers[0] || "New";
+                const newLoc = p.new_drawers[0];
+
+                // [修改重點] 過濾邏輯：
+                // 1. 如果新位置無效 (undefined)，跳過
+                // 2. 如果新舊位置一樣，跳過
+                // 3. [NEW] 如果舊位置是 "New" (代表是新零件)，也跳過！只顯示真正需要「搬移」的項目
+                if (newLoc && newLoc !== "undefined" && oldLoc !== newLoc && oldLoc !== "New") {
+                    pendingMoves.push({
+                        part: p,
+                        from: oldLoc,
+                        to: newLoc,
+                        done: false
+                    });
+                }
+            });
+
+            if (pendingMoves.length === 0) {
+                alert("沒有需要「移動」的舊零件。\n(新零件請直接依照最佳化結果入庫即可)");
+                return;
+            }
+
+            // 排序：依「來源抽屜」排序 (從小到大)
+            pendingMoves.sort((a, b) => {
+                const numA = parseInt(a.from.replace('a','')) || 0;
+                const numB = parseInt(b.from.replace('a','')) || 0;
+                return numA - numB;
+            });
+
+            document.getElementById('migration-stats').innerText = `共有 ${pendingMoves.length} 個舊零件需要搬家`;
+            updateProgressBar();
+
+            // 渲染清單
+            pendingMoves.forEach((move, index) => {
+                const item = document.createElement('div');
+                item.id = `move-item-${index}`;
+                item.className = 'bg-white border rounded-lg p-3 mb-2 shadow-sm flex items-center justify-between transition-all hover:shadow-md';
+                
+                const imgHtml = move.part.img ? 
+                    `<img src="${move.part.img}" class="w-12 h-12 object-contain bg-gray-50 rounded border mr-3">` : 
+                    `<div class="w-12 h-12 bg-gray-100 rounded border mr-3 flex items-center justify-center"><i class="fa-solid fa-cube text-gray-300"></i></div>`;
+
+                item.innerHTML = `
+                    <div class="flex items-center flex-1">
+                        ${imgHtml}
+                        <div>
+                            <div class="font-bold text-sm text-gray-800 font-mono">${move.part.id}</div>
+                            <div class="text-xs text-gray-500 truncate w-32">${move.part.name}</div>
+                        </div>
+                    </div>
+                    
+                    <div class="flex items-center gap-3 mr-4">
+                        <div class="text-center">
+                            <div class="text-[10px] text-gray-400 font-bold">FROM</div>
+                            <div class="bg-red-50 text-red-600 font-bold px-2 py-1 rounded text-lg border border-red-100 min-w-[3rem] text-center">${move.from}</div>
+                        </div>
+                        <i class="fa-solid fa-arrow-right text-gray-300"></i>
+                        <div class="text-center">
+                            <div class="text-[10px] text-gray-400 font-bold">TO</div>
+                            <div class="bg-green-50 text-green-600 font-bold px-2 py-1 rounded text-lg border border-green-100 min-w-[3rem] text-center">${move.to}</div>
+                        </div>
+                    </div>
+
+                    <button onclick="executeMoveItem(${index})" id="btn-move-${index}" class="w-12 h-12 rounded-full border-2 border-gray-200 text-gray-300 hover:border-green-500 hover:text-green-500 transition flex items-center justify-center text-xl">
+                        <i class="fa-solid fa-check"></i>
+                    </button>
+                `;
+                listContainer.appendChild(item);
+            });
+
+            document.getElementById('migration-modal').classList.remove('hidden');
+        };
+		
+        window.closeMigrationModal = () => {
+            document.getElementById('migration-modal').classList.add('hidden');
+            // 關閉時刷新主畫面，以反映已完成的搬移
+            renderUI();
+        };
+
+        window.updateProgressBar = () => {
+            const total = pendingMoves.length;
+            const pct = Math.round((completedMovesCount / total) * 100);
+            document.getElementById('migration-progress').style.width = `${pct}%`;
+            document.getElementById('progress-text').innerText = `${completedMovesCount} / ${total} (${pct}%)`;
+        };
+
+        // 2. 執行單一搬移 (寫入 DB)
+        window.executeMoveItem = async (index) => {
+            const move = pendingMoves[index];
+            if (move.done) return; // 防止重複點擊
+
+            const btn = document.getElementById(`btn-move-${index}`);
+            const row = document.getElementById(`move-item-${index}`);
+            
+            // UI Loading 狀態
+            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
+            btn.className = 'w-12 h-12 rounded-full bg-gray-100 text-blue-500 flex items-center justify-center';
+
+            try {
+                const { db, updateDoc, doc, arrayUnion, arrayRemove } = window.dbFuncs;
+                const ref = doc(db, 'artifacts', 'lego-number-app', 'public', 'data', 'lego_mappings', move.part.id);
+
+                // 資料庫原子操作：移除舊位置，加入新位置
+                await updateDoc(ref, {
+                    drawers: arrayRemove(move.from)
+                });
+                await updateDoc(ref, {
+                    drawers: arrayUnion(move.to),
+                    updated_at: new Date().toISOString()
+                });
+
+                // 標記成功
+                move.done = true;
+                completedMovesCount++;
+                
+                // 更新本地資料 (這樣關閉視窗後，主畫面的格子才會變)
+                move.part.current_drawers = [move.to]; // 更新"真實"位置為新位置
+
+                // UI 變更為完成樣式
+                btn.innerHTML = '<i class="fa-solid fa-check"></i>';
+                btn.className = 'w-12 h-12 rounded-full bg-green-500 text-white border-none shadow-lg transform scale-110 transition';
+                btn.onclick = null; // 移除點擊事件
+                
+                row.classList.add('opacity-50', 'bg-gray-100'); // 讓整行變淡
+                
+                updateProgressBar();
+
+            } catch (e) {
+                console.error("Move Failed", e);
+                alert("寫入失敗，請檢查網路");
+                btn.innerHTML = '<i class="fa-solid fa-triangle-exclamation"></i>';
+                btn.className = 'w-12 h-12 rounded-full bg-red-100 text-red-500 border border-red-300';
+            }
+        };
+        async function initApp() {
+            try {
+                const app = initializeApp(firebaseConfig);
+                const auth = getAuth(app);
+                db = getFirestore(app);
+                
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        document.getElementById('status').innerHTML = '<span class="text-green-600 font-bold">已連線</span>';
+                        document.getElementById('load-btn').disabled = false;
+                        // Expose DB functions to window for UI calls
+                        window.dbFuncs = { updateDoc, doc, arrayUnion, arrayRemove, getDoc, db };
+                    } else {
+                        signInAnonymously(auth);
+                    }
+                });
+            } catch (e) {
+                console.error("Firebase Error", e);
+                document.getElementById('status').innerHTML = '<span class="text-red-500">連線錯誤</span>';
+            }
+        }
+
+        // --- 輔助函式 (Levenshtein, Features) 省略以節省篇幅，邏輯不變 ---
+        function levenshtein(a, b) { if(!a)return b?b.length:0; if(!b)return a?a.length:0; a=a.toLowerCase().trim(); b=b.toLowerCase().trim(); const matrix=[]; for(let i=0;i<=b.length;i++)matrix[i]=[i]; for(let j=0;j<=a.length;j++)matrix[0][j]=j; for(let i=1;i<=b.length;i++){for(let j=1;j<=a.length;j++){if(b.charAt(i-1)===a.charAt(j-1)){matrix[i][j]=matrix[i-1][j-1]}else{matrix[i][j]=Math.min(matrix[i-1][j-1]+1,Math.min(matrix[i][j-1]+1,matrix[i-1][j]+1))}}} return matrix[b.length][a.length]; }
+        function extractFeatures(name) { if(!name)return{type:"Other",features:[],raw:""}; const lowerName=name.toLowerCase(); const types=["technic brick","technic pin","technic axle","technic beam","technic gear","technic liftarm","technic connector","technic bush","technic shock","technic steering","technic","brick, modified","plate, modified","tile, modified","slope, curved","slope, inverted","hinge brick","hinge plate","hinge cylinder","hinge","bracket","turntable","steering","seat","brick","plate","tile","arch","slope","wedge","cone","cylinder","round brick","round plate","round tile","dish","dome","bar","antenna","flag","panel","door","window","frame","glass","wheel","tire","rim","mudguard","propeller","minifigure","creature","animal","container","box","crate","plant","rock","projectile"]; let foundType="Other"; for(const type of types){if(lowerName.includes(type)){foundType=type;break}} const featureKeywords=["clip","hole","handle","ball","socket","smooth","grille","round","curved","swivel","top","base","inverted","double","connector","pin","axle","bush"]; const foundFeatures=featureKeywords.filter(kw=>lowerName.includes(kw)); const sizeMatch=lowerName.match(/\d+\s*x\s*\d+(\s*x\s*\d+)?/); const sizeStr=sizeMatch?sizeMatch[0].replace(/\s/g,''):""; return{type:foundType,features:foundFeatures,size:sizeStr,raw:lowerName}; }
+        function calculateLegoSimilarity(itemA,itemB){ const fA=itemA.features; const fB=itemB.features; let score=0; if(fA.type===fB.type&&fA.type!=="Other"){score+=200;const dist=levenshtein(itemA.name,itemB.name);score-=dist}else{const typeAHead=fA.type.split(/[\s,]+/)[0];const typeBHead=fB.type.split(/[\s,]+/)[0];if(typeAHead===typeBHead&&typeAHead.length>2){score+=50}else{score-=1000}} const commonFeatures=fA.features.filter(f=>fB.features.includes(f));score+=(commonFeatures.length*20); if(fA.type===fB.type&&fA.size&&fB.size){if(levenshtein(fA.size,fB.size)<=1){score+=15}} return score; }
+        function sortPartsBySimilarity(parts){ if(parts.length===0)return[]; let pool=parts.map(p=>({...p,features:extractFeatures(p.name||`Part ${p.id}` )})); pool.sort((a,b)=>{if(a.features.type!==b.features.type){return a.features.type.localeCompare(b.features.type)}return a.name.localeCompare(b.name,undefined,{numeric:true})}); const sorted=[]; let current=pool.shift(); sorted.push(current); while(pool.length>0){let bestIndex=-1;let maxScore=-Infinity;for(let i=0;i<pool.length;i++){const candidate=pool[i];const score=calculateLegoSimilarity(current,candidate);if(score>maxScore){maxScore=score;bestIndex=i}}if(maxScore>-500&&bestIndex!==-1){current=pool.splice(bestIndex,1)[0]}else{current=pool.shift()}sorted.push(current)}return sorted; }
+
+        // --- 主程式邏輯 ---
+
+        window.loadAndOptimize = async () => {
+            if (!db) return;
+            const btn = document.getElementById('load-btn');
+            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> 讀取中...';
+            btn.disabled = true;
+
+            const mainLimit = parseInt(document.getElementById('cfg-limit').value);
+
+            try {
+                const querySnapshot = await getDocs(collection(db, 'artifacts', 'lego-number-app', 'public', 'data', 'lego_mappings'));
+                
+                // 預先掃描
+                const drawerUsage = {}; 
+                querySnapshot.forEach((doc) => {
+                    const data = doc.data();
+                    const partId = data.part_id;
+                    let currentDrawers = [];
+                    if (Array.isArray(data.drawers)) currentDrawers = data.drawers;
+                    else if (data.drawer_id) currentDrawers = [data.drawer_id];
+
+                    currentDrawers.forEach(d => {
+                        const numStr = d.replace('a', '');
+                        if (!drawerUsage[numStr]) drawerUsage[numStr] = new Set();
+                        drawerUsage[numStr].add(partId);
+                    });
+                });
+
+                let rawParts = [];
+                querySnapshot.forEach((doc) => {
+                    const data = doc.data();
+                    let currentDrawers = [];
+                    if (Array.isArray(data.drawers)) currentDrawers = data.drawers;
+                    else if (data.drawer_id) currentDrawers = [data.drawer_id];
+
+                    // 這裡的 currentDrawers 就是目前雲端上真實的位置
+                    // 我們會用它來初始化 new_drawers (模擬位置)，方便直接從現狀開始操作
+                    
+                    const mainOld = [];
+                    const overflowOld = [];
+                    let occupiesMainExclusively = false;
+
+                    currentDrawers.forEach(d => {
+                        const num = parseInt(d.replace('a', ''));
+                        if (num > mainLimit) overflowOld.push(d);
+                        else {
+                            mainOld.push(d);
+                            if (drawerUsage[d.replace('a', '')].size === 1) occupiesMainExclusively = true;
+                        }
+                    });
+
+                    const isHighVolumeInitial = overflowOld.length > 0 || occupiesMainExclusively;
+
+                    rawParts.push({
+                        id: data.part_id,
+                        name: data.part_name || "", 
+                        img: data.img_url || "",
+                        current_drawers: currentDrawers, // 真實位置
+                        new_drawers: [...currentDrawers], // 用於模擬的位置 (初始=真實)
+                        isHighVolume: isHighVolumeInitial
+                    });
+                });
+
+                allParts = rawParts; // 暫時不自動排序，直接呈現現狀
+                document.getElementById('total-parts').textContent = allParts.length;
+                
+                renderUI();       
+                
+                btn.innerHTML = '<i class="fa-solid fa-rotate-right"></i> 重新整理';
+                btn.disabled = false;
+                document.getElementById('simulation-area').classList.remove('hidden');
+
+            } catch (error) {
+                console.error("Error:", error);
+                alert("讀取失敗: " + error.message);
+                btn.innerHTML = '讀取';
+                btn.disabled = false;
+            }
+        };
+
+// ==========================================
+        //   AI 核心演算法：逆向推導容量最佳化版
+        // ==========================================
+
+        // 1. 同義詞家族
+        const SYNONYM_FAMILIES = {
+            'claw': 'HORN_FAMILY', 'horn': 'HORN_FAMILY', 'barb': 'HORN_FAMILY', 'tooth': 'HORN_FAMILY', 'spike': 'HORN_FAMILY',
+            'clip': 'CLIP_FAMILY', 'holder': 'CLIP_FAMILY',
+            'handle': 'HANDLE_FAMILY', 'bar': 'HANDLE_FAMILY',
+            'pin': 'PIN_FAMILY', 'axle': 'AXLE_FAMILY', 'bush': 'BUSH_FAMILY',
+            'slope': 'SLOPE_FAMILY', 'curved': 'SLOPE_FAMILY' 
+        };
+
+        // 2. [UPDATE] 物理體積分析 (Unit Volume)
+        function analyzePartSemantics(part) {
+            const name = part.name.toLowerCase();
+            
+            // A. 基礎類型
+            let type = "Other";
+            if (name.includes("technic")) type = "Technic";
+            else if (name.includes("brick")) type = "Brick";
+            else if (name.includes("plate")) type = "Plate";
+            else if (name.includes("tile")) type = "Tile";
+            else if (name.includes("slope")) type = "Slope";
+            else if (name.includes("wedge")) type = "Wedge";
+            else if (name.includes("minifigure") || name.includes("head") || name.includes("torso")) type = "Minifig";
+
+            // B. 體積密度係數 (越厚越高)
+            let densityFactor = 1.5; 
+            if (type === "Brick") densityFactor = 3.0; // 最佔空間
+            if (type === "Technic") densityFactor = 1.2; // 很多洞，較省空間
+            if (type === "Plate") densityFactor = 1.0;
+            if (type === "Tile") densityFactor = 0.8; // 最薄
+
+            // C. 尺寸解析 (2 x 4)
+            let width = 1, length = 1;
+            const sizeMatch = name.match(/(\d+)\s*x\s*(\d+)/);
+            if (sizeMatch) {
+                width = parseInt(sizeMatch[1]);
+                length = parseInt(sizeMatch[2]);
+            } else {
+                // 無尺寸標示時的推測
+                if (name.includes("small") || name.includes("pin") || name.includes("bush")) { width = 1; length = 1; }
+                else if (name.includes("large") || name.includes("dish") || name.includes("wheel")) { width = 4; length = 4; }
+                else { width = 2; length = 2; }
+            }
+
+            // D. 單一物理體積 (Unit Volume Score)
+            const unitVolume = width * length * densityFactor;
+
+            // E. 家族
+            let family = null;
+            for (const key in SYNONYM_FAMILIES) {
+                if (name.includes(key)) { family = SYNONYM_FAMILIES[key]; break; }
+            }
+
+            return { type, unitVolume, family, width, length };
+        }
+
+        // 3. 相似度評分
+        function calculatePairScore(partA, partB) {
+            const metaA = partA.meta;
+            const metaB = partB.meta;
+            
+            // 類型不同絕對不混
+            if (metaA.type !== metaB.type) return -9999;
+
+            let score = 0;
+            // 家族相同加超多分
+            if (metaA.family && metaB.family && metaA.family === metaB.family) score += 1000;
+            
+            // 名稱相似度
+            const dist = levenshtein(partA.name, partB.name);
+            score -= dist * 5; 
+            
+            // 尺寸接近加分 (視覺整齊)
+            if (metaA.width === metaB.width && metaA.length === metaB.length) score += 100;
+            else if (Math.abs(metaA.width - metaB.width) + Math.abs(metaA.length - metaB.length) <= 1) score += 50;
+
+            return score;
+        }
+
+		
+		// 4. [UPDATE] 主程式：1:450 全域最佳化
+        window.runAutoOptimization = () => {
+            if (allParts.length === 0) { alert("請先讀取雲端資料"); return; }
+            
+            const grid = document.getElementById('grid-container');
+            grid.style.opacity = '0.5';
+
+            setTimeout(() => {
+                // === Step 1: 建立現況索引 ===
+                const drawerCounts = {};
+                allParts.forEach(p => {
+                    const d = p.current_drawers[0];
+                    if (d) { 
+                        const num = parseInt(d.replace('a',''));
+                        if(!drawerCounts[num]) drawerCounts[num] = 0;
+                        drawerCounts[num]++;
+                    }
+                });
+
+                // === Step 2: 容量與數量推估 ===
+                const STANDARD_DRAWER_CAPACITY = 2000; 
+                let totalEstimatedItems = 0;
+
+                allParts.forEach(p => {
+                    p.meta = analyzePartSemantics(p);
+                    const d = p.current_drawers[0];
+
+                    if (!d) {
+                        p.totalVolume = p.meta.unitVolume * 5; 
+                        p.estQty = 5;
+                    } else {
+                        const num = parseInt(d.replace('a',''));
+                        const isBag = num >= 478;
+                        const roommates = drawerCounts[num] || 1;
+                        if (isBag) {
+                            p.totalVolume = STANDARD_DRAWER_CAPACITY * 2; 
+                        } else {
+                            p.totalVolume = STANDARD_DRAWER_CAPACITY / roommates;
+                        }
+                        p.estQty = Math.max(1, Math.round(p.totalVolume / p.meta.unitVolume));
+                    }
+                    totalEstimatedItems += p.estQty;
+                });
+
+                // === Step 3: 分級 (1-450 為同一組) ===
+                const bags = [];      
+                const large = [];     
+                const smallPool = []; // 包含獨佔與共用，稍後統一分配
+
+                allParts.forEach(p => {
+                    p.new_drawers = []; 
+                    const d = p.current_drawers[0];
+                    let num = d ? parseInt(d.replace('a','')) : 1;
+
+                    if (num >= 478) {
+                        bags.push(p);
+                    } else if (num >= 451 && num <= 477) {
+                        large.push(p); // C區固定放大型
+                    } else {
+                        // 1-450 都是小型區，全部放入池中重新洗牌
+                        smallPool.push(p);
+                    }
+                });
+
+                // === Step 4: 智慧配對 (針對 smallPool) ===
+                // 先挑出必須獨佔的 (體積太大或手動標記)
+                const smallExclusive = [];
+                const smallShared = [];
+
+                smallPool.forEach(p => {
+                    if (p.isHighVolume || p.totalVolume > (STANDARD_DRAWER_CAPACITY * 0.8)) {
+                        smallExclusive.push(p);
+                    } else {
+                        smallShared.push(p);
+                    }
+                });
+
+                // 進行配對
+                const typeGroups = {};
+                smallShared.forEach(p => {
+                    if (!typeGroups[p.meta.type]) typeGroups[p.meta.type] = [];
+                    typeGroups[p.meta.type].push(p);
+                });
+
+                const sharedPairs = []; 
+                const LABEL_OVERHEAD = STANDARD_DRAWER_CAPACITY * 0.15; // 稍微增加標籤成本，避免太擠
+
+                Object.keys(typeGroups).forEach(type => {
+                    let pool = typeGroups[type];
+                    pool.sort((a, b) => b.totalVolume - a.totalVolume); // 大的先配
+
+                    while (pool.length > 0) {
+                        const seed = pool.shift();
+                        const currentDrawerGroup = [seed];
+                        let currentLoad = seed.totalVolume;
+
+                        const searchLimit = Math.min(pool.length, 50); 
+                        for (let i = 0; i < searchLimit; i++) {
+                             // 只要能塞進去，就繼續配對 (Greedy)
+                            if (currentLoad + pool[0].totalVolume + LABEL_OVERHEAD <= STANDARD_DRAWER_CAPACITY) {
+                                // 這裡加入簡單的「類型+家族」優先檢查會更好，但基礎邏輯是填滿空間
+                            }
+                        }
+                        
+                        // 簡單版配對邏輯：只要還塞得下，就找最相似的
+                        while (pool.length > 0 && currentLoad < STANDARD_DRAWER_CAPACITY) {
+                             let bestIdx = -1;
+                             let maxScore = -9999;
+                             
+                             // 在剩餘池中找最佳室友
+                             const subLimit = Math.min(pool.length, 30);
+                             for(let i=0; i<subLimit; i++) {
+                                 const candidate = pool[i];
+                                 if (currentLoad + candidate.totalVolume + LABEL_OVERHEAD > STANDARD_DRAWER_CAPACITY) continue;
+                                 
+                                 const score = calculatePairScore(seed, candidate);
+                                 if (score > maxScore) { maxScore = score; bestIdx = i; }
+                             }
+
+                             if (bestIdx !== -1 && maxScore > 0) {
+                                 const mate = pool.splice(bestIdx, 1)[0];
+                                 currentDrawerGroup.push(mate);
+                                 currentLoad += (mate.totalVolume + LABEL_OVERHEAD);
+                             } else {
+                                 break; // 塞不下了
+                             }
+                        }
+                        sharedPairs.push(currentDrawerGroup);
+                    }
+                });
+
+                // === Step 5: 空間填入 (分配順序：B -> A) ===
+                
+                // 5.1 Bags 維持原位
+                bags.forEach(p => p.new_drawers = p.current_drawers.length > 0 ? [...p.current_drawers] : ["478"]);
+                
+                // 5.2 Large (C區 451-477) 簡單排列
+                let slotL = 451;
+                large.sort((a,b) => a.meta.type.localeCompare(b.meta.type));
+                large.forEach(p => {
+                    if (slotL <= 477) { p.new_drawers = [slotL.toString()]; slotL++; } 
+                    else { p.new_drawers = ["478"]; } // 溢出到袋子
+                });
+
+                // 5.3 Small (A+B區 1-450)
+                let smallDrawersPayload = [];
+                smallExclusive.forEach(p => smallDrawersPayload.push({ parts: [p], type: p.meta.type }));
+                sharedPairs.forEach(group => smallDrawersPayload.push({ parts: group, type: group[0].meta.type }));
+
+                // 排序：讓同類型的抽屜靠在一起
+                const typeOrder = { "Brick": 1, "Plate": 2, "Tile": 3, "Slope": 4, "Wedge": 5, "Technic": 6, "Minifig": 7, "Other": 99 };
+                smallDrawersPayload.sort((a, b) => {
+                    const tA = typeOrder[a.type] || 99;
+                    const tB = typeOrder[b.type] || 99;
+                    if (tA !== tB) return tA - tB;
+                    // 同類型內，依名稱排序
+                    return a.parts[0].name.localeCompare(b.parts[0].name);
+                });
+
+                // 定義可用空間：優先填 B區 (361-450)，再填 A區 (1-360)
+                let availableSlots = [];
+                for (let i = 361; i <= 450; i++) availableSlots.push(i); // B區 (90格)
+                for (let i = 1; i <= 360; i++) availableSlots.push(i);   // A區 (360格)
+
+                let pointer = 0;
+                smallDrawersPayload.forEach(payload => {
+                    if (pointer < availableSlots.length) {
+                        const drawerId = availableSlots[pointer].toString();
+                        payload.parts.forEach(p => p.new_drawers = [drawerId]);
+                        pointer++;
+                    } else {
+                        // 真的爆倉了 -> 478
+                        payload.parts.forEach(p => p.new_drawers = ["478"]); 
+                    }
+                });
+
+                // === Step 6: 孤兒救援 ===
+                let rescuedCount = 0;
+                allParts.forEach(p => {
+                    if (!p.new_drawers || p.new_drawers.length === 0 || !p.new_drawers[0]) {
+                        p.new_drawers = ["478"];
+                        rescuedCount++;
+                    }
+                });
+
+                renderUI();
+                grid.style.opacity = '1';
+                
+                const movedCount = allParts.filter(p => {
+                    const oldLoc = p.current_drawers[0] || "";
+                    const newLoc = p.new_drawers[0] || "";
+                    return oldLoc !== newLoc;
+                }).length;
+
+                if (movedCount > 0) {
+                    if(confirm(`AI 最佳化完成！\n推估總量：${totalEstimatedItems.toLocaleString()} 顆\n\n已將 1-450 號抽屜視為整體進行最佳化。\n優先填滿 B區 (頂層)，再填入 A區 (底層)。\n\n建議移動數：${movedCount}\n是否開啟搬家清單？`)) {
+                        showMigrationModal();
+                    }
+                } else {
+                    alert("目前配置已是最佳狀態！");
+                }
+
+            }, 100); 
+        };
+		
+		// --- 核心：繪圖邏輯 (物理配置圖版) ---
+        function renderUI() {
+            const gridContainer = document.getElementById('grid-container');
+            gridContainer.innerHTML = '';
+            
+            // 改為 Flex Column 佈局，讓 A/B/C 區垂直堆疊
+            gridContainer.className = 'flex flex-col gap-6 bg-gray-100 p-4 border-4 border-gray-800 overflow-auto';
+            gridContainer.style.display = 'flex'; 
+            gridContainer.style.gridTemplateColumns = 'none'; 
+            gridContainer.style.gridTemplateRows = 'none';
+
+            // 建立快查表
+            simulatedMapping = {};
+            allParts.forEach(p => {
+                p.new_drawers.forEach(d => {
+                    const dStr = d.toString().replace('a', '');
+                    if (!simulatedMapping[dStr]) simulatedMapping[dStr] = [];
+                    simulatedMapping[dStr].push(p);
+                });
+            });
+
+            // 輔助函式：產生單一區域的網格
+            const createZone = (zoneName, startId, rows, cols, isCentered = false) => {
+                // 區域標題
+                const header = document.createElement('div');
+                header.innerHTML = `<h3 class="font-bold text-gray-700 mb-1 text-sm"><i class="fa-solid fa-layer-group mr-2"></i>${zoneName}</h3>`;
+                header.className = isCentered ? "text-center w-1/2 mx-auto" : "w-full";
+                gridContainer.appendChild(header);
+
+                // 區域容器
+                const zoneGrid = document.createElement('div');
+                zoneGrid.className = 'grid gap-1 bg-gray-800 p-1 border-2 border-gray-600 shadow-xl';
+                zoneGrid.style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
+                
+                // 如果是 C 區 (中層)，稍微縮小一點或置中
+                if (isCentered) {
+                    zoneGrid.className += " w-1/2 mx-auto"; // 寬度減半並置中
+                }
+
+                // 產生格子 (依循：右上角最小，直式排列)
+                // 邏輯：Col 由右至左 (cols-1 -> 0), Row 由上至下 (0 -> rows-1)
+                // DrawerID = startId + (logicalCol * rows) + row
+                
+                // 為了配合 CSS Grid 的由左至右排列，我們需要兩層迴圈：
+                // 外層 Row (0..rows-1)，內層 Col (0..cols-1)
+                // 但計算 ID 時，Col 0 (畫面最左) 對應的是 logicalCol (cols-1)
+                
+                for (let r = 0; r < rows; r++) {
+                    for (let c = 0; c < cols; c++) {
+                        // 計算邏輯列 (畫面最右邊是第 0 列，最左邊是第 cols-1 列)
+                        const logicalCol = (cols - 1) - c;
+                        
+                        // 計算抽屜號碼
+                        const drawerNum = startId + (logicalCol * rows) + r;
+                        const drawerStr = drawerNum.toString();
+
+                        // 建立格子 DOM
+                        const cell = document.createElement('div');
+                        cell.className = 'border border-gray-600 bg-white p-0.5 text-xs relative flex flex-col justify-between overflow-hidden h-20 transition cursor-pointer hover:border-blue-500 hover:ring-2 hover:ring-blue-200 group';
+                        
+                        // 點擊事件
+                        cell.onclick = () => openMoveModal(drawerStr, simulatedMapping[drawerStr] || []);
+
+                        // 抽屜號碼標籤
+                        const numTag = document.createElement('div');
+                        numTag.className = 'absolute top-0 left-0 bg-gray-100 px-1 text-[9px] font-bold z-10 pointer-events-none group-hover:bg-blue-100 group-hover:text-blue-700';
+                        numTag.innerText = drawerNum;
+                        cell.appendChild(numTag);
+
+                        // 內容物預覽
+                        const partsInDrawer = simulatedMapping[drawerStr] || [];
+                        const contentDiv = document.createElement('div');
+                        contentDiv.className = 'flex flex-col items-center justify-center h-full w-full pt-3 gap-0.5 pointer-events-none';
+                        
+                        // 只顯示前 2 個零件，避免擠爆
+                        partsInDrawer.slice(0, 2).forEach(p => {
+                            const pDiv = document.createElement('div');
+                            let bgClass = p.isHighVolume ? 'bg-red-50 border-red-100' : 'bg-white border-gray-100';
+                            pDiv.className = `flex items-center w-full ${bgClass} rounded border shadow-sm px-1 h-6`;
+                            
+                            const imgHtml = p.img ? `<img src="${p.img}" class="w-4 h-4 object-contain mr-1">` : '';
+                            pDiv.innerHTML = `${imgHtml}<span class="font-mono text-[8px] truncate leading-none">${p.id}</span>`;
+                            contentDiv.appendChild(pDiv);
+                        });
+                        
+                        if(partsInDrawer.length > 2) {
+                            const more = document.createElement('div');
+                            more.className = "text-[8px] text-gray-400 leading-none";
+                            more.innerText = `+${partsInDrawer.length - 2}`;
+                            contentDiv.appendChild(more);
+                        }
+
+                        cell.appendChild(contentDiv);
+                        zoneGrid.appendChild(cell);
+                    }
+                }
+                gridContainer.appendChild(zoneGrid);
+            };
+
+            // 1. 繪製頂層 B區 (361-450) - 5 Rows x 18 Cols
+            createZone("頂層 (B區) - 小型與獨佔", 361, 5, 18);
+
+            // 2. 繪製中層 C區 (451-477) - 3 Rows x 9 Cols (置中)
+            createZone("中層 (C區) - 大型零件", 451, 3, 9, true);
+
+            // 3. 繪製底層 A區 (1-360) - 20 Rows x 18 Cols
+            createZone("底層 (A區) - 主要庫存", 1, 20, 18);
+        }
+		
+        // --- 互動功能：搬移視窗 (Modal) ---
+        let currentSourceDrawer = null;
+        let selectedPartForMove = null;
+
+        window.openMoveModal = (drawerId, parts) => {
+            currentSourceDrawer = drawerId;
+            selectedPartForMove = null;
+            document.getElementById('modal-drawer-id').innerText = drawerId;
+            document.getElementById('modal-parts-list').innerHTML = '';
+            document.getElementById('target-drawer-input').value = '';
+            document.getElementById('move-confirm-area').classList.add('hidden');
+
+            const container = document.getElementById('modal-parts-list');
+            
+            if (parts.length === 0) {
+                container.innerHTML = '<div class="text-gray-400 text-center py-4 italic">此抽屜是空的</div>';
+            } else {
+                parts.forEach(p => {
+                    const div = document.createElement('div');
+                    div.className = 'flex items-center p-2 border rounded cursor-pointer hover:bg-blue-50 transition';
+                    div.onclick = () => selectPartToMove(div, p);
+                    
+                    const imgHtml = p.img ? `<img src="${p.img}" class="w-10 h-10 object-contain mr-2 bg-white rounded border">` : `<div class="w-10 h-10 bg-gray-200 rounded mr-2 flex items-center justify-center"><i class="fa-solid fa-cube text-gray-400"></i></div>`;
+                    
+                    div.innerHTML = `
+                        ${imgHtml}
+                        <div class="flex-1 overflow-hidden">
+                            <div class="font-bold font-mono text-sm">${p.id}</div>
+                            <div class="text-xs text-gray-500 truncate">${p.name}</div>
+                        </div>
+                        <i class="fa-regular fa-circle text-gray-300 text-xl ml-2 check-icon"></i>
+                    `;
+                    container.appendChild(div);
+                });
+            }
+
+            document.getElementById('move-modal').classList.remove('hidden');
+        };
+
+        window.closeMoveModal = () => {
+            document.getElementById('move-modal').classList.add('hidden');
+        };
+
+        function selectPartToMove(divElement, part) {
+            // 清除其他選取
+            const allItems = document.getElementById('modal-parts-list').children;
+            for(let item of allItems) {
+                item.classList.remove('border-blue-500', 'bg-blue-100');
+                item.querySelector('.check-icon').className = 'fa-regular fa-circle text-gray-300 text-xl ml-2 check-icon';
+            }
+            
+            // 選取當前
+            divElement.classList.add('border-blue-500', 'bg-blue-100');
+            divElement.querySelector('.check-icon').className = 'fa-solid fa-circle-check text-blue-600 text-xl ml-2 check-icon';
+            
+            selectedPartForMove = part;
+            document.getElementById('move-confirm-area').classList.remove('hidden');
+            document.getElementById('target-drawer-input').focus();
+        }
+
+        // 數字鍵盤輸入
+        window.appendNumber = (num) => {
+            const input = document.getElementById('target-drawer-input');
+            input.value += num;
+        };
+        window.clearNumber = () => {
+            const input = document.getElementById('target-drawer-input');
+            input.value = '';
+        };
+        window.backspaceNumber = () => {
+            const input = document.getElementById('target-drawer-input');
+            input.value = input.value.slice(0, -1);
+        };
+
+        // 執行搬移 (直接寫入 DB)
+        window.confirmMove = async () => {
+            if (!selectedPartForMove || !currentSourceDrawer) return;
+            const targetDrawer = document.getElementById('target-drawer-input').value.trim();
+            if (!targetDrawer) { alert("請輸入目標抽屜號碼"); return; }
+            if (targetDrawer === currentSourceDrawer) { alert("目標與來源相同"); return; }
+
+            const btn = document.getElementById('confirm-move-btn');
+            const originalText = btn.innerHTML;
+            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> 搬移中...';
+            btn.disabled = true;
+
+            try {
+                const { db, updateDoc, doc, arrayUnion, arrayRemove } = window.dbFuncs;
+                const ref = doc(db, 'artifacts', 'lego-number-app', 'public', 'data', 'lego_mappings', selectedPartForMove.id);
+
+                // 1. 從舊位置移除
+                await updateDoc(ref, {
+                    drawers: arrayRemove(currentSourceDrawer)
+                });
+                // 2. 加入新位置
+                await updateDoc(ref, {
+                    drawers: arrayUnion(targetDrawer),
+                    updated_at: new Date().toISOString()
+                });
+
+                // 更新本地資料與 UI
+                // 移除舊的
+                const oldIdx = selectedPartForMove.new_drawers.indexOf(currentSourceDrawer);
+                if(oldIdx > -1) selectedPartForMove.new_drawers.splice(oldIdx, 1);
+                
+                // 加入新的
+                if(!selectedPartForMove.new_drawers.includes(targetDrawer)) {
+                    selectedPartForMove.new_drawers.push(targetDrawer);
+                }
+
+                // 更新畫面
+                closeMoveModal();
+                renderUI();
+                
+                // 小提示
+                const msg = document.createElement('div');
+                msg.className = 'fixed bottom-4 right-4 bg-green-600 text-white px-4 py-2 rounded shadow-lg z-[60] animate-bounce';
+                msg.innerHTML = `<i class="fa-solid fa-check mr-2"></i> ${selectedPartForMove.id} 已移至 ${targetDrawer}`;
+                document.body.appendChild(msg);
+                setTimeout(() => msg.remove(), 2000);
+
+            } catch (e) {
+                console.error("Move Error:", e);
+                alert("搬移失敗: " + e.message);
+            } finally {
+                btn.innerHTML = originalText;
+                btn.disabled = false;
+            }
+        };
+
+        initApp();
+    </script>
+</head>
+<body class="bg-gray-100 text-gray-800">
+
+    <div class="sticky top-0 bg-white shadow-md z-50 p-4">
+        <div class="max-w-7xl mx-auto flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+            <div>
+                <h1 class="text-xl font-bold"><i class="fa-solid fa-dolly text-blue-600 mr-2"></i>樂高抽屜手動搬移工具</h1>
+                <p class="text-xs text-gray-500" id="status">連接中...</p>
+            </div>
+            
+            <div class="flex flex-wrap gap-4 items-end bg-gray-50 p-2 rounded border">
+                <div>
+                    <label class="block text-xs font-bold text-gray-600">Rows</label>
+                    <input type="number" id="cfg-rows" value="20" class="w-14 border rounded p-1 text-center" onchange="renderUI()">
+                </div>
+                <div>
+                    <label class="block text-xs font-bold text-gray-600">Cols</label>
+                    <input type="number" id="cfg-cols" value="18" class="w-14 border rounded p-1 text-center" onchange="renderUI()">
+                </div>
+                <div>
+                    <label class="block text-xs font-bold text-gray-600">主區上限</label>
+                    <input type="number" id="cfg-limit" value="360" class="w-14 border rounded p-1 text-center text-blue-600 font-bold" onchange="renderUI()">
+                </div>
+                <div class="h-8 w-px bg-gray-300 mx-2"></div>
+                <button id="load-btn" onclick="loadAndOptimize()" disabled class="bg-blue-600 text-white px-4 py-1.5 rounded font-bold hover:bg-blue-700 disabled:bg-gray-300 shadow">
+                    <i class="fa-solid fa-cloud-arrow-down mr-1"></i> 讀取雲端配置
+                </button>
+				<div class="h-8 w-px bg-gray-300 mx-2"></div>
+				<button onclick="runAutoOptimization()" class="bg-purple-600 text-white px-4 py-1.5 rounded font-bold hover:bg-purple-700 shadow flex items-center">
+					<i class="fa-solid fa-wand-magic-sparkles mr-2"></i> 執行 AI 最佳化
+				</button>
+
+            </div>
+        </div>
+        <div class="max-w-7xl mx-auto mt-2 text-xs text-gray-500 flex justify-between items-center">
+    <span><i class="fa-solid fa-hand-pointer mr-1"></i> 點擊下方任意抽屜，即可開始搬移零件。</span>
+    <span class="bg-blue-100 text-blue-700 px-2 py-0.5 rounded font-bold">
+        總零件數：<span id="total-parts">0</span>
+    </span>
+</div>
+    </div>
+
+    <div id="simulation-area" class="hidden max-w-[1400px] mx-auto p-4 h-[calc(100vh-140px)]">
+        <div class="bg-white p-4 rounded-lg shadow overflow-auto h-full">
+            <div id="grid-container" class="grid gap-1 border-4 border-gray-800 p-1 bg-gray-800" style="min-width: 1200px;">
+                <!-- Grid Cells -->
+            </div>
+        </div>
+    </div>
+
+    <!-- Move Modal -->
+    <div id="move-modal" class="fixed inset-0 bg-black/60 z-[70] hidden flex items-center justify-center p-4 backdrop-blur-sm">
+        <div class="bg-white rounded-xl shadow-2xl w-full max-w-md flex flex-col max-h-[90vh]">
+            <!-- Header -->
+            <div class="p-4 border-b flex justify-between items-center bg-gray-50 rounded-t-xl">
+                <h3 class="font-bold text-lg text-gray-800"><i class="fa-solid fa-box-open text-blue-600 mr-2"></i>抽屜 <span id="modal-drawer-id" class="text-blue-700 text-2xl"></span> 的內容</h3>
+                <button onclick="closeMoveModal()" class="text-gray-400 hover:text-gray-600 w-8 h-8 rounded-full hover:bg-gray-200"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+
+            <!-- Content List -->
+            <div class="p-4 overflow-y-auto flex-1 min-h-[150px]" id="modal-parts-list">
+                <!-- Items injected here -->
+            </div>
+
+            <!-- Action Area -->
+            <div id="move-confirm-area" class="p-4 border-t bg-gray-50 hidden">
+                <p class="text-xs font-bold text-gray-600 mb-2">移動至哪個抽屜？</p>
+                <div class="flex gap-2 mb-3">
+                    <input type="number" id="target-drawer-input" class="flex-1 border-2 border-blue-500 rounded-lg p-2 text-2xl text-center font-bold" placeholder="?">
+                    <button id="confirm-move-btn" onclick="confirmMove()" class="bg-blue-600 text-white px-4 rounded-lg font-bold shadow hover:bg-blue-700 w-24">
+                        <i class="fa-solid fa-check"></i> 確認
+                    </button>
+                </div>
+                
+                <!-- Numpad -->
+                <div class="grid grid-cols-4 gap-2">
+                    <button onclick="appendNumber('1')" class="bg-white border rounded p-2 hover:bg-gray-100 font-bold text-lg">1</button>
+                    <button onclick="appendNumber('2')" class="bg-white border rounded p-2 hover:bg-gray-100 font-bold text-lg">2</button>
+                    <button onclick="appendNumber('3')" class="bg-white border rounded p-2 hover:bg-gray-100 font-bold text-lg">3</button>
+                    <button onclick="backspaceNumber()" class="bg-red-50 border border-red-200 rounded p-2 hover:bg-red-100 text-red-500"><i class="fa-solid fa-delete-left"></i></button>
+                    
+                    <button onclick="appendNumber('4')" class="bg-white border rounded p-2 hover:bg-gray-100 font-bold text-lg">4</button>
+                    <button onclick="appendNumber('5')" class="bg-white border rounded p-2 hover:bg-gray-100 font-bold text-lg">5</button>
+                    <button onclick="appendNumber('6')" class="bg-white border rounded p-2 hover:bg-gray-100 font-bold text-lg">6</button>
+                    <button onclick="clearNumber()" class="bg-gray-200 border rounded p-2 hover:bg-gray-300 text-gray-600 text-xs">CLR</button>
+
+                    <button onclick="appendNumber('7')" class="bg-white border rounded p-2 hover:bg-gray-100 font-bold text-lg">7</button>
+                    <button onclick="appendNumber('8')" class="bg-white border rounded p-2 hover:bg-gray-100 font-bold text-lg">8</button>
+                    <button onclick="appendNumber('9')" class="bg-white border rounded p-2 hover:bg-gray-100 font-bold text-lg">9</button>
+                    <button onclick="appendNumber('0')" class="bg-white border rounded p-2 hover:bg-gray-100 font-bold text-lg">0</button>
+                </div>
+            </div>
+        </div>
+    </div>
+	<div id="migration-modal" class="fixed inset-0 bg-black/60 z-[80] hidden flex items-center justify-center p-4 backdrop-blur-sm">
+        <div class="bg-white rounded-xl shadow-2xl w-full max-w-2xl flex flex-col h-[85vh]">
+            <div class="p-4 border-b bg-gradient-to-r from-purple-600 to-blue-600 rounded-t-xl text-white flex justify-between items-center">
+                <div>
+                    <h3 class="font-bold text-lg"><i class="fa-solid fa-clipboard-list mr-2"></i>搬家任務清單</h3>
+                    <p class="text-xs opacity-80" id="migration-stats">計算中...</p>
+                </div>
+                <button onclick="closeMigrationModal()" class="text-white hover:text-gray-200 w-8 h-8"><i class="fa-solid fa-xmark text-xl"></i></button>
+            </div>
+
+            <div class="flex-1 overflow-y-auto bg-gray-50 p-2" id="migration-list-container">
+                </div>
+
+            <div class="p-4 border-t bg-white flex justify-between items-center">
+                <div class="w-full bg-gray-200 rounded-full h-2.5 mr-4">
+                    <div id="migration-progress" class="bg-green-600 h-2.5 rounded-full" style="width: 0%"></div>
+                </div>
+                <span class="text-xs font-bold text-gray-600 whitespace-nowrap" id="progress-text">0%</span>
+            </div>
+        </div>
+    </div>
+	<script>
+        // PWA Service Worker Registration
+        if ('serviceWorker' in navigator) {
+            window.addEventListener('load', () => {
+                navigator.serviceWorker.register('./service-worker.js')
+                    .then(reg => console.log('Service Worker registered', reg))
+                    .catch(err => console.log('Service Worker registration failed', err));
+            });
+        }
+    </script>
+</body>
+</html>
